@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Проверка оформления · {{ book.name }}</title>
+    <style>
+{{ styles | safe }}
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>Нормоконтроль</strong>
+      <span>ГОСТ 7.32–2017 · {{ scope }}</span>
+    </header>
+    <main>
+      <section class="intro" aria-labelledby="report-title">
+        <div>
+          <h1 id="report-title">Проверка оформления</h1>
+          <p>{{ book.name }} · Листов PDF: {{ book.total_sheets }}</p>
+          <p>Проверены листы PDF {{ book.pages[0].physical }}–{{ book.pages[-1].physical }}
+             · расчётные страницы {{ book.pages[0].number }}–{{ book.pages[-1].number }}</p>
+        </div>
+        <div class="totals" aria-label="Сводка результатов">
+          <div><b>{{ counts[states.FAIL] }}</b>Нарушений</div>
+          <div><b>{{ counts[states.REVIEW] }}</b>Для просмотра</div>
+          <div><b>{{ counts[states.ADVICE] }}</b>Рекомендаций</div>
+        </div>
+      </section>
+
+      {% include "workspace.html" %}
+    </main>
+
+    <!-- Данные проверки и координаты фрагментов на листах PDF. -->
+    <script type="application/json" id="data">
+{{ data | tojson(indent=2) }}
+    </script>
+
+    <!-- Изображения листов PDF, по одному JPEG на блок. -->
+    {% for element_id, encoded in previews.items() %}
+    <script type="text/plain" id="{{ element_id }}">
+{{ encoded | image_lines }}
+    </script>
+    {% endfor %}
+
+    <script>
+{{ script | safe }}
+    </script>
+  </body>
+</html>

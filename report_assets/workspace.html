@@ -1,0 +1,75 @@
+      <noscript>
+        <section class="static-issues">
+          <h2>Замечания</h2>
+          {% set issues = data["items"] | selectattr("status", "in", ("FAIL", "REVIEW", "ADVICE")) %}
+          {% for category, group in issues | groupby("category") %}
+          <h3>{{ category }} ({{ group | length }})</h3>
+          <ul>
+            {% for item in group | sort(attribute="page") %}
+            <li>Стр. {{ item.page }} · {{ data.statusNames[item.status] }} · {{ item.clause }}<br>
+              <strong>{{ item.title }}</strong> · {{ item.message }}</li>
+            {% endfor %}
+          </ul>
+          {% else %}
+          <p>Замечаний нет.</p>
+          {% endfor %}
+        </section>
+      </noscript>
+      <section id="workspace" class="workspace" aria-label="Разбор замечаний" hidden>
+        <div class="queue">
+          <div class="controls">
+            <h2>Замечания</h2>
+            <label for="search">Поиск по тексту, номеру пункта или коду</label>
+            <input id="search" type="search" placeholder="Например, таблица или 6.5.7">
+            <div class="filters">
+              <select id="state" aria-label="Статус проверки">
+                <option value="FAIL">Нарушения</option>
+                <option value="REVIEW">Для просмотра</option>
+                <option value="ADVICE">Рекомендации</option>
+                <option value="PASS">Соответствует</option>
+                <option value="NA">Неприменимо</option>
+                <option value="ALL">Все результаты</option>
+              </select>
+              <select id="page" aria-label="Страница документа">
+                <option value="">Все страницы</option>
+              </select>
+            </div>
+            <label for="category">Категория</label>
+            <select id="category">
+              <option value="">Все категории</option>
+            </select>
+          </div>
+          <div id="found" class="listhead" aria-live="polite"></div>
+          <div id="queue"></div>
+          <button id="reset" type="button" hidden>Сбросить фильтры</button>
+        </div>
+
+        <article id="detail" aria-labelledby="title" hidden>
+          <section class="observation">
+            <div class="meta">
+              <span id="chip"></span>
+              <span id="rule"></span>
+            </div>
+            <h2 id="title"></h2>
+            <p id="message"></p>
+            <dl id="compare"></dl>
+          </section>
+          <section class="document" aria-label="Место в документе">
+            <div class="docbar">
+              <div>
+                <h3>Где искать</h3>
+                <b id="position"></b>
+              </div>
+              <button id="zoom" type="button" aria-pressed="false">Увеличить</button>
+            </div>
+            <div id="locations" aria-label="Связанные места"></div>
+            <div id="scroller" tabindex="0" aria-label="Просмотр страницы PDF">
+              <div id="sheet">
+                <img id="scan" alt="Страница проверяемого документа">
+                <div id="mark" hidden></div>
+              </div>
+            </div>
+            <p id="excerpt"></p>
+          </section>
+        </article>
+      </section>

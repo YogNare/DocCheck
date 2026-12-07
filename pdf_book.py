@@ -1,308 +1,226 @@
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+from pathlib import Path
 import re
-import statistics
-from dataclasses import dataclass
-from typing import override
+from typing import TYPE_CHECKING
 
 import pymupdf
 
-from pdf_image import PDFImage
+from book_parser import PDFBookParser, split_margins
+from contents_check import inspect_contents
+from figures import inspect_figures
+from layout import graphics, reading_order, text_grids
 from pdf_line import PDFLine
-from pdf_object import PDFObject
 from pdf_page import PDFPage
-from pdf_paragraph import PDFParagraph
-from settings import GostSettings, Kind
-from units import mm_to_pt
+from tables import inspect_tables
 
-_SENTENCE_END = (".", "!", "?", "…")
-_ENUM_INTRO_END = (".", ";", ":", "!", "?")
-
-
-def dominant_value(values: list[float], tol: float, min_count: int, min_share: float = 0.0) -> float | None:
-    """Среднее значений из самого плотного окна шириной tol (или None, если плотного окна нет)."""
-    if len(values) < min_count:
-        return None
-    values = sorted(values)
-    best_count, best_lo, best_hi = 0, 0, 0
-    lo = 0
-    for hi, value in enumerate(values):
-        while value - values[lo] > tol:
-            lo += 1
-        if hi - lo + 1 > best_count:
-            best_count, best_lo, best_hi = hi - lo + 1, lo, hi
-    if best_count < min_count or best_count / len(values) < min_share:
-        return None
-    window = values[best_lo:best_hi + 1]
-    return sum(window) / len(window)
+if TYPE_CHECKING:
+    from contents_check import Entry, Heading
+    from figures import Figure
+    from pdf_paragraph import PDFParagraph
+    from results import Audit
+    from tables import Table
 
 
-@dataclass
-class _SplitContext:
-    left: float
-    right: float
-    pitch: float | None   # обычный шаг между строками на странице
-    justified: bool       # на странице есть общий правый край (выключка по ширине)
+def inside(line, box, pad=0):
+    x, y = (line.x0 + line.x1) / 2, line.center_y
+    return box[0] - pad <= x <= box[2] + pad and box[1] <= y <= box[3]
+
+
+def belongs_to_same_text_line(previous, fragment):
+    if previous is None or previous.role != "body" or fragment.role != "body":
+        return False
+    if previous.direction != (1, 0) or fragment.direction != (1, 0):
+        return False
+    baseline_gap = abs(previous.spans[-1].origin[1] - fragment.spans[0].origin[1])
+    gap = fragment.x0 - previous.x1
+    separated_by_space = str(previous)[-1].isspace() or str(fragment)[0].isspace()
+    return baseline_gap < .6 and -.5 <= gap <= max(18, fragment.spans[0].size * 1.6) and separated_by_space
+
+
+def assemble_block(lines):
+    baselines = defaultdict(list)
+    for line in lines:
+        baseline = round(line.spans[0].origin[1])
+        baselines[baseline].append(line)
+
+    rows_with_cells = [row for row in baselines.values() if len(row) >= 2]
+    column_counts = Counter()
+    for row in rows_with_cells:
+        column_counts.update({round(cell.x0 / 3) for cell in row})
+    columns = {x for x, count in column_counts.items() if count >= 2}
+    if len(columns) >= 2:
+        for row in rows_with_cells:
+            if sum(round(cell.x0 / 3) in columns for cell in row) < 2:
+                continue
+            for cell in row:
+                if cell.role == "body":
+                    cell.role = "table"
+
+    merged = []
+    for row in baselines.values():
+        for fragment in sorted(row, key=lambda line: line.x0):
+            previous = merged[-1] if merged else None
+            if not belongs_to_same_text_line(previous, fragment):
+                merged.append(fragment)
+                continue
+            previous.spans.extend(fragment.spans)
+            previous.x1 = max(previous.x1, fragment.x1)
+            previous.visible_right = max(previous.visible_right, fragment.visible_right)
+            previous.y0 = min(previous.y0, fragment.y0)
+            previous.y1 = max(previous.y1, fragment.y1)
+    return merged
+
+
+def classify_line(line, text, tables, images):
+    if any(inside(line, box) for box, _ in tables):
+        return "table"
+    if line.direction != (1, 0):
+        return "graphic"
+    if len(text) <= 35 and any(inside(line, box, 16 if len(text) <= 3 else 0) for box in images):
+        return "graphic"
+    if len(text) <= 2 and any(x0 - 4 <= line.x0 <= x1 + 4 and 0 <= line.y0 - y1 < 23
+                              for x0, _, x1, y1 in images):
+        return "graphic"
+    if images and re.fullmatch(r"[а-я](?:\s+[а-я])+", text):
+        return "graphic"
+    return "body"
+
+
+def extract_lines(page, tables, boxes):
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    page_lines = []
+    for block in page.get_text("rawdict", flags=flags)["blocks"]:
+        block_lines = []
+        for raw in block.get("lines", ()):
+            line = PDFLine(block=block["number"], direction=tuple(raw["dir"]))
+            for span in raw["spans"]:
+                chars = span["chars"]
+                visible = [c["bbox"] for c in chars if c["c"].strip()]
+                span["text"] = "".join(c["c"] for c in chars)
+                if visible:
+                    span["visible_x"] = (min(box[0] for box in visible), max(box[2] for box in visible))
+                line.add_span(span)
+            text = str(line).replace("\u200b", "").strip()
+            if not text:
+                continue
+            line.role = classify_line(line, text, tables, boxes)
+            block_lines.append(line)
+        page_lines.extend(assemble_block(block_lines))
+    return page_lines
+
+
+def selected_pdf(source: Path, start_sheet: int) -> bytes:
+    with pymupdf.open(source) as original:
+        if original.needs_pass:
+            raise ValueError("Для чтения PDF требуется пароль")
+        if start_sheet > original.page_count:
+            raise ValueError(f"В PDF {original.page_count} листов, начальный лист {start_sheet} вне диапазона")
+        with pymupdf.open() as selected:
+            # Ссылки могут вести на исключённые листы. Для анализа нужны текст и геометрия.
+            selected.insert_pdf(original, from_page=start_sheet - 1, to_page=original.page_count - 1,
+                                links=False)
+            return selected.tobytes(garbage=3)
 
 
 class PDFBook:
-    """PDF, разобранный на страницы -> абзацы -> строки, плюс картинки."""
+    headings: list[Heading]
+    toc_pages: set[int]
+    missing_from_contents: list[Heading]
+    contents: list[Entry] | None
+    figures: list[Figure]
+    unmatched_images: list
+    dangling_figures: list
+    abbreviated_references: list
+    table_objects: list[Table]
+    unbound_table_labels: list
+    paragraphs: list[PDFParagraph]
+    body_left: float | None
+    last_audit: Audit | None
 
-    def __init__(self, path: str, settings: GostSettings | None = None):
-        self.path = path
-        self.settings = settings or GostSettings()
-        self._compile_patterns()
-        self._paragraph_counter = 0
+    def __init__(self, path, first_page=4, *, start_sheet=1):
+        self._load(path, first_page, start_sheet)
+        self.analyze_layout()
 
-        self.pages: list[PDFPage] = self._read_pages(path)
+    @classmethod
+    def read(cls, path, first_page=4, *, start_sheet=1):
+        book = cls.__new__(cls)
+        book._load(path, first_page, start_sheet)
+        return book
+
+    def _load(self, path, first_page, start_sheet):
+        if type(first_page) is not int or first_page < 1:
+            raise ValueError("Номер первой страницы должен быть положительным целым")
+        if type(start_sheet) is not int or start_sheet < 1:
+            raise ValueError("Начальный лист PDF должен быть положительным целым")
+        source = Path(path)
+        self.name = source.name
+        if start_sheet == 1:
+            self.source_bytes = source.read_bytes()
+        else:
+            self.source_bytes = selected_pdf(source, start_sheet)
+        self.pages, self.lines = [], []
+        with pymupdf.open(stream=self.source_bytes, filetype="pdf") as doc:
+            if doc.needs_pass:
+                raise ValueError("Для чтения PDF требуется пароль")
+            self.total_sheets = start_sheet - 1 + len(doc)
+            for physical, page in enumerate(doc, start_sheet):
+                self._read_page(page, physical, first_page + physical - 1)
+        if not self.pages:
+            raise ValueError("PDF не содержит страниц")
+        self.lines = tuple(self.lines)
         for page in self.pages:
-            self._measure_edges(page)
-            self._split_paragraphs(page)
-            self._classify(page)
+            page.all_lines = self.lines
+        self.last_audit = None
+
+    def _read_page(self, page, physical, expected):
+        start = len(self.lines)
+        boxes = [tuple(info["bbox"]) for info in page.get_image_info()]
+        tables, vectors = graphics(page)
+        page_lines = extract_lines(page, tables, boxes)
+        tables += list(text_grids(page_lines, tables))
+        table_regions = [pymupdf.Rect(box) for box, _ in tables]
+        figure_regions = []
+        for box in vectors:
+            region = pymupdf.Rect(box)
+            threshold = 0.75 * region.get_area()
+            if not any((region & table).get_area() >= threshold for table in table_regions):
+                figure_regions.append(box)
+        self.lines.extend(reading_order(page_lines, page.cropbox.width))
+        self.pages.append(PDFPage(expected, page.cropbox.width, page.cropbox.height, self.lines,
+                                  range(start, len(self.lines)), images=boxes, physical=physical,
+                                  tables=tables, vectors=figure_regions, rotated=bool(page.rotation),
+                                  rotation=page.rotation))
+
+    def iter_body_lines(self):
+        for page in self.pages:
+            for index in page.body:
+                line = self.lines[index]
+                if line.role == "body":
+                    yield line
+
+    def previews(self):
+        with pymupdf.open(stream=self.source_bytes, filetype="pdf") as doc:
+            for page in doc:
+                scale = min(1.55, 1200 / max(page.rect.width, page.rect.height))
+                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                yield pixmap.tobytes("jpeg", jpg_quality=76)
+
+    def analyze_layout(self):
+        for line in self.lines:
+            if line.role not in ("graphic", "table"):
+                line.role = "body"
+        self.last_audit = None
+        split_margins(self)
+        self.contents = inspect_contents(self)
+        self.figures, self.unmatched_images = inspect_figures(self)
+        self.table_objects = inspect_tables(self)
+        PDFBookParser(self).paragraph_split(margins_ready=True)
 
     @property
-    def all_lines(self) -> list[PDFLine]:
-        return [line for page in self.pages for line in page.lines]
+    def standard_space(self):
+        return self.body_left
 
-    # ------------------------------------------------------------------ чтение PDF
-
-    def _read_pages(self, path: str) -> list[PDFPage]:
-        pages: list[PDFPage] = []
-        with pymupdf.open(path) as doc:
-            for index, src in enumerate(doc):
-                page = PDFPage(index + 1, src.rect.width, src.rect.height)
-                page.tables = self._find_tables(src)
-                self._read_images(src, page)
-                self._read_lines(src, page)
-                pages.append(page)
-        return pages
-
-    def _find_tables(self, src: pymupdf.Page) -> list[PDFObject]:
-        if not self.settings.ignore_tables:
-            return []
-        try:
-            return [PDFObject(*table.bbox) for table in src.find_tables().tables]
-        except Exception:  # старая версия PyMuPDF или сбой поиска - просто не выделяем таблицы
-            return []
-
-    @staticmethod
-    def _inside(obj: PDFObject, areas: list[PDFObject]) -> bool:
-        cx, cy = obj.center_x, (obj.y0 + obj.y1) / 2
-        return any(a.x0 <= cx <= a.x1 and a.y0 <= cy <= a.y1 for a in areas)
-
-    def _read_images(self, src: pymupdf.Page, page: PDFPage) -> None:
-        min_size = mm_to_pt(self.settings.figure.min_size_mm)
-        for info in src.get_image_info():
-            image = PDFImage(*info["bbox"])
-            if image.width < min_size or image.height < min_size:
-                continue  # значки, формулы-картинки
-            if self._inside(image, page.tables):
-                continue
-            page.add_image(image)
-
-    def _read_lines(self, src: pymupdf.Page, page: PDFPage) -> None:
-        ps = self.settings.page
-        zone = mm_to_pt(ps.margin_zone_tolerance_mm)
-        top_limit = mm_to_pt(ps.margin_top_mm) + zone
-        bottom_limit = page.height - mm_to_pt(ps.margin_bottom_mm) - zone
-
-        raw_lines: list[PDFLine] = []
-        # rawdict нужен, чтобы брать границы строки по первому/последнему НЕпробельному символу:
-        # пробел в конце строки входит в рамку строки и сдвигает поле и центр на ~1 мм
-        for block in src.get_text("rawdict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
-            if block["type"] != 0:
-                continue
-            for raw in block["lines"]:
-                if abs(raw["dir"][1]) > 0.1:  # вертикальный текст пропускаем
-                    continue
-                spans = [(sp, "".join(ch["c"] for ch in sp["chars"])) for sp in raw["spans"]]
-                spans = [(sp, text) for sp, text in spans if text.strip()]
-                if not spans:
-                    continue
-                main = max(spans, key=lambda item: len(item[1].strip()))[0]  # преобладающий шрифт строки
-                glyphs = [ch for sp, _ in spans for ch in sp["chars"] if not ch["c"].isspace()]
-                raw_lines.append(PDFLine(
-                    min(ch["bbox"][0] for ch in glyphs), raw["bbox"][1],
-                    max(ch["bbox"][2] for ch in glyphs), raw["bbox"][3],
-                    text="".join(text for _, text in spans).strip(),
-                    font=main["font"],
-                    font_size=main["size"],
-                    bold=bool(main["flags"] & 16) or "bold" in main["font"].lower(),
-                    baseline=main["origin"][1],
-                ))
-
-        for line in self._merge_same_baseline(raw_lines):
-            if self._inside(line, page.tables):
-                continue
-            if line.y1 <= top_limit:
-                line.page = page
-                page.header_lines.append(line)
-            elif line.y0 >= bottom_limit:
-                line.page = page
-                page.footer_lines.append(line)
-            else:
-                page.add_line(line)
-
-    @staticmethod
-    def _merge_same_baseline(lines: list[PDFLine]) -> list[PDFLine]:
-        """Куски текста на одной строке (например, номер + табуляция + название) склеиваем в одну строку."""
-        lines = sorted(lines, key=lambda ln: ln.baseline)
-        groups: list[list[PDFLine]] = []
-        for line in lines:
-            if groups and abs(line.baseline - groups[-1][0].baseline) < 0.25 * line.font_size:
-                groups[-1].append(line)
-            else:
-                groups.append([line])
-
-        merged: list[PDFLine] = []
-        for group in groups:
-            group.sort(key=lambda ln: ln.x0)
-            current = group[0]
-            for nxt in group[1:]:
-                if nxt.x0 - current.x1 > 4 * current.font_size:  # далеко - это другая колонка, не склеиваем
-                    merged.append(current)
-                    current = nxt
-                    continue
-                main = current if len(current.text) >= len(nxt.text) else nxt
-                current = PDFLine(
-                    min(current.x0, nxt.x0), min(current.y0, nxt.y0),
-                    max(current.x1, nxt.x1), max(current.y1, nxt.y1),
-                    text=f"{current.text} {nxt.text}", font=main.font, font_size=main.font_size,
-                    bold=main.bold, baseline=main.baseline,
-                )
-            merged.append(current)
-        return merged
-
-    # ------------------------------------------------------------------ края текста
-
-    def _measure_edges(self, page: PDFPage) -> None:
-        """Левый край текста и край выключки вправо по самому частому положению строк."""
-        if len(page.lines) < 3:
-            return
-        tol = mm_to_pt(self.settings.tolerances.position_mm)
-        page.left_edge = dominant_value([ln.x0 for ln in page.lines], tol, min_count=3, min_share=0.25)
-        page.right_edge = dominant_value([ln.x1 for ln in page.lines], tol, min_count=3, min_share=0.3)
-
-    # ------------------------------------------------------------------ абзацы
-
-    def _split_paragraphs(self, page: PDFPage) -> None:
-        if not page.lines:
-            return
-        page.lines.sort(key=lambda ln: (ln.baseline, ln.x0))
-        left = page.left_edge if page.left_edge is not None else mm_to_pt(self.settings.page.margin_left_mm)
-        right = page.right_edge if page.right_edge is not None else max(ln.x1 for ln in page.lines)
-
-        ctx = _SplitContext(left, right, self._typical_pitch(page), justified=page.right_edge is not None)
-
-        current: PDFParagraph | None = None
-        for line in page.lines:
-            if current is None or self._starts_new_paragraph(current, line, ctx):
-                self._paragraph_counter += 1
-                current = PDFParagraph(self._paragraph_counter, page=page)
-                page.paragraphs.append(current)
-            current.add_line(line)
-
-    @staticmethod
-    def _typical_pitch(page: PDFPage) -> float | None:
-        """Обычный шаг между строками внутри абзаца на странице (медиана)."""
-        steps = [b.baseline - a.baseline for a, b in zip(page.lines, page.lines[1:])
-                 if 0 < b.baseline - a.baseline < 3 * a.font_size and abs(a.font_size - b.font_size) < 0.5]
-        return statistics.median(steps) if len(steps) >= 3 else None
-
-    def _starts_new_paragraph(self, par: PDFParagraph, line: PDFLine, ctx: _SplitContext) -> bool:
-        h = self.settings.heuristics
-        left, right = ctx.left, ctx.right
-        prev = par.lines[-1]
-
-        # 1. сменилось начертание или кегль (заголовок -> текст)
-        if prev.bold != line.bold or abs(prev.font_size - line.font_size) > 0.5:
-            return True
-
-        # 2. вертикальный разрыв больше обычного шага между строками
-        pitch = par.pitch() or ctx.pitch
-        limit = 1.4 * pitch if pitch else h.gap_factor * line.font_size
-        if line.baseline - prev.baseline > limit:
-            return True
-
-        # 3. строка начинается как заголовок или подпись
-        if self._starts_element(line.text):
-            return True
-
-        # 4. центрированная строка продолжает центрированную подпись/заголовок (структурные заголовки однострочные)
-        if (self._may_wrap_centered(par.first_line.text)
-                and self._centered_like(prev, left, right) and self._centered_like(line, left, right)):
-            return False
-
-        # 5. красная строка
-        if line.x0 - left > mm_to_pt(h.indent_detect_mm):
-            return True
-
-        # 6. предыдущая строка короткая и закончилась точкой: значит, это был конец абзаца
-        prev_text = prev.text.rstrip()
-        if ctx.justified and prev_text.endswith(_SENTENCE_END) and right - prev.x1 > mm_to_pt(h.short_line_mm):
-            return True
-
-        # 7. маркер перечисления после законченного предложения или двоеточия
-        if self._rx_list.match(line.text) and prev_text.endswith(_ENUM_INTRO_END):
-            return True
-
-        return False
-
-    def _may_wrap_centered(self, first_line_text: str) -> bool:
-        return any(rx.match(first_line_text) for rx in (
-            self._rx_figure, self._rx_figure_prefix, self._rx_table, self._rx_h1, self._rx_h2, self._rx_h3,
-        ))
-
-    def _centered_like(self, line: PDFLine, left: float, right: float) -> bool:
-        margin = mm_to_pt(self.settings.heuristics.indent_detect_mm)
-        tol = 3 * mm_to_pt(self.settings.tolerances.position_mm)
-        return (line.x0 - left > margin and right - line.x1 > margin
-                and abs(line.center_x - (left + right) / 2) <= tol)
-
-    # ------------------------------------------------------------------ тип абзаца
-
-    def _compile_patterns(self) -> None:
-        p = self.settings.patterns
-        self._rx_structural = re.compile(p.structural, re.IGNORECASE)
-        self._rx_h1 = re.compile(p.heading_1)
-        self._rx_h2 = re.compile(p.heading_2)
-        self._rx_h3 = re.compile(p.heading_3)
-        self._rx_list = re.compile(p.list_item)
-        self._rx_figure = re.compile(p.figure_caption)
-        self._rx_figure_prefix = re.compile(p.figure_caption_prefix)
-        self._rx_table = re.compile(p.table_caption)
-
-    def _starts_element(self, text: str) -> bool:
-        return any(rx.match(text) for rx in (
-            self._rx_structural, self._rx_h3, self._rx_h2, self._rx_h1, self._rx_figure, self._rx_table,
-        ))
-
-    def _classify(self, page: PDFPage) -> None:
-        for par in page.paragraphs:
-            par.kind = self._kind_of(par, page)
-
-    def _kind_of(self, par: PDFParagraph, page: PDFPage) -> Kind:
-        first = par.first_line.text
-        if self._rx_structural.match(first):
-            return Kind.HEADING_STRUCT
-        if self._rx_table.match(first):
-            return Kind.TABLE_CAPTION
-        if self._rx_figure.match(first) or (self._rx_figure_prefix.match(first) and self._is_under_image(par, page)):
-            return Kind.FIGURE_CAPTION
-        if len(par.lines) <= 3:  # заголовок не бывает длинным
-            for rx, kind in ((self._rx_h3, Kind.HEADING_3), (self._rx_h2, Kind.HEADING_2), (self._rx_h1, Kind.HEADING_1)):
-                if rx.match(first):
-                    return kind
-        if self._rx_list.match(first):
-            return Kind.LIST_ITEM
-        return Kind.BODY
-
-    def _is_under_image(self, par: PDFParagraph, page: PDFPage) -> bool:
-        max_gap = mm_to_pt(self.settings.figure.caption_max_gap_mm)
-        return any(0 <= par.y0 - image.y1 <= max_gap for image in page.images)
-
-    # ------------------------------------------------------------------ вывод
-
-    @override
-    def __str__(self) -> str:
-        return "".join(f"--------\n{page}" for page in self.pages)
+    def __str__(self):
+        return "\n".join(map(str, self.pages))
